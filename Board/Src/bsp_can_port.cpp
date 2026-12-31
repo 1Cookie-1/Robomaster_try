@@ -6,17 +6,29 @@
 #include <string.h>
 
 struct BspCanOpaque {
-    CAN_HandleTypeDef* hcan;
+    struct Subscription {
+        BspCanRxCallback callback;
+        void* user;
+    };
+
+    enum class State : uint8_t {
+        Stopped,
+        Starting,
+        Started,
+        Faulted,  // 启动失败且未能干净地回滚，需要重新初始化硬件。
+    };
 
     // 固定容量的多订阅者列表，不使用堆。
     static constexpr uint8_t kMaxRxCallbacks = 6U;
-    BspCanRxCallback cbs[kMaxRxCallbacks];
-    uint8_t cb_count;
-    bool started;
+
+    CAN_HandleTypeDef* hcan;
+    Subscription subscriptions[kMaxRxCallbacks]{};
+    uint8_t subscription_count = 0U;
+    State state = State::Stopped;
 };
 
 // 只实现本工程实际接出的 CAN1。
-static BspCanOpaque s_can1{&hcan1, {nullptr}, 0U, false};
+static BspCanOpaque s_can1{&hcan1};
 
 static inline BspCanOpaque* to_impl(BspCanHandle h)
 {
@@ -54,15 +66,73 @@ static inline void can_unlock(uint32_t primask)
     __set_PRIMASK(primask);
 }
 
-// 首次使用时配置 CAN1：接收全部帧到 FIFO0，然后启动并使能接收中断。
-static bool ensure_started(BspCanOpaque* impl)
+static BspCanStatus state_to_status(BspCanOpaque::State state)
 {
+    switch (state) {
+    case BspCanOpaque::State::Started:
+        return BSP_CAN_OK;
+    case BspCanOpaque::State::Starting:
+        return BSP_CAN_BUSY;
+    case BspCanOpaque::State::Faulted:
+        return BSP_CAN_DRIVER_ERROR;
+    case BspCanOpaque::State::Stopped:
+        return BSP_CAN_NOT_STARTED;
+    }
+    return BSP_CAN_DRIVER_ERROR;
+}
+
+// 启动失败时只回滚已经执行的硬件步骤，最终状态必须是 Stopped 或 Faulted。
+static BspCanStatus fail_start(BspCanOpaque* impl, bool hardware_started)
+{
+    bool cleaned = true;
+
+    if (hardware_started) {
+        if (HAL_CAN_DeactivateNotification(
+                impl->hcan,
+                CAN_IT_RX_FIFO0_MSG_PENDING |
+                    CAN_IT_RX_FIFO1_MSG_PENDING) != HAL_OK) {
+            cleaned = false;
+        }
+        if (HAL_CAN_Stop(impl->hcan) != HAL_OK) {
+            cleaned = false;
+        }
+    }
+
+    const uint32_t primask = can_lock();
+    // 只有硬件回到 READY 才能认为失败已清理干净，允许下一次重新启动。
+    if (impl->hcan->State != HAL_CAN_STATE_READY) {
+        cleaned = false;
+    }
+    impl->state = cleaned ? BspCanOpaque::State::Stopped
+                          : BspCanOpaque::State::Faulted;
+    can_unlock(primask);
+
+    return BSP_CAN_DRIVER_ERROR;
+}
+
+BspCanStatus bsp_can_start(BspCanHandle h)
+{
+    auto* impl = to_impl(h);
     if (!impl || !impl->hcan) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
-    if (impl->started) {
-        return true;
+
+    const uint32_t primask = can_lock();
+    if (impl->state == BspCanOpaque::State::Started) {
+        can_unlock(primask);
+        return BSP_CAN_OK;
     }
+    if (impl->state == BspCanOpaque::State::Starting) {
+        can_unlock(primask);
+        return BSP_CAN_BUSY;
+    }
+    if (impl->state == BspCanOpaque::State::Faulted) {
+        can_unlock(primask);
+        return BSP_CAN_DRIVER_ERROR;
+    }
+    // 先占有启动权，再在锁外执行可能等待的 HAL 调用。
+    impl->state = BspCanOpaque::State::Starting;
+    can_unlock(primask);
 
     CAN_FilterTypeDef filter{};
     filter.FilterBank = 0U;
@@ -77,37 +147,54 @@ static bool ensure_started(BspCanOpaque* impl)
     filter.SlaveStartFilterBank = 14U;
 
     if (HAL_CAN_ConfigFilter(impl->hcan, &filter) != HAL_OK) {
-        return false;
+        return fail_start(impl, false);
     }
     if (HAL_CAN_Start(impl->hcan) != HAL_OK) {
-        return false;
-    }
-    if (HAL_CAN_ActivateNotification(
-            impl->hcan,
-            CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING) != HAL_OK) {
-        (void)HAL_CAN_Stop(impl->hcan);
-        return false;
+        return fail_start(impl, false);
     }
 
-    impl->started = true;
-    return true;
+    // HAL_CAN_ActivateNotification 只写中断使能位，不等待。
+    // 在同一临界区内开中断并发布 STARTED，避免接收中断在 STARTING 时反复空转。
+    constexpr uint32_t kReceiveInterrupts =
+        CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING;
+    const uint32_t start_primask = can_lock();
+    if (HAL_CAN_ActivateNotification(impl->hcan, kReceiveInterrupts) ==
+        HAL_OK) {
+        impl->state = BspCanOpaque::State::Started;
+        can_unlock(start_primask);
+        return BSP_CAN_OK;
+    }
+    can_unlock(start_primask);
+
+    return fail_start(impl, true);
 }
 
 static void dispatch_rx(CAN_HandleTypeDef* hcan, uint32_t fifo)
 {
     auto* impl = from_hal(hcan);
-    if (!impl || !impl->started) {
+    if (!impl || !impl->hcan) {
         return;
     }
 
-    // 先复制一份回调表，回调中重新注册不会影响本批帧。
-    BspCanRxCallback callbacks[BspCanOpaque::kMaxRxCallbacks];
+    // 先复制一份（回调, user）快照，调用期间不持有临界区。
+    BspCanOpaque::Subscription callbacks[BspCanOpaque::kMaxRxCallbacks]{};
+    uint8_t count = 0U;
+    bool started = false;
+
     const uint32_t primask = can_lock();
-    const uint8_t count = impl->cb_count;
-    for (uint8_t i = 0U; i < count; ++i) {
-        callbacks[i] = impl->cbs[i];
+    if (impl->state == BspCanOpaque::State::Started) {
+        started = true;
+        count = impl->subscription_count;
+        for (uint8_t i = 0U; i < count; ++i) {
+            callbacks[i] = impl->subscriptions[i];
+        }
     }
     can_unlock(primask);
+
+    // 启动未完成时不能取走 FIFO；保持 pending，等 STARTED 后再处理。
+    if (!started) {
+        return;
+    }
 
     // 即使没有订阅者也读出并释放 FIFO，避免它一直占满。
     while (HAL_CAN_GetRxFifoFillLevel(hcan, fifo) > 0U) {
@@ -128,10 +215,9 @@ static void dispatch_rx(CAN_HandleTypeDef* hcan, uint32_t fifo)
             memcpy(f.data, raw, f.len);
         }
 
-
         for (uint8_t i = 0U; i < count; ++i) {
-            if (callbacks[i]) {
-                callbacks[i](&f);
+            if (callbacks[i].callback) {
+                callbacks[i].callback(callbacks[i].user, &f);
             }
         }
     }
@@ -147,79 +233,64 @@ extern "C" void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef* hcan)
     dispatch_rx(hcan, CAN_RX_FIFO1);
 }
 
-void bsp_can_init(BspCanHandle h, BspCanRxCallback cb)
-{
-    auto* impl = to_impl(h);
-    if (!impl) {
-        return;
-    }
-
-    // legacy 规则：覆盖所有已注册回调。
-    const uint32_t primask = can_lock();
-    impl->cb_count = 0U;
-    if (cb) {
-        impl->cbs[0] = cb;
-        impl->cb_count = 1U;
-    }
-    can_unlock(primask);
-
-    (void)ensure_started(impl);  // void 接口无法返回启动失败
-}
-
-bool bsp_can_add_rx_callback(BspCanHandle h, BspCanRxCallback cb)
+BspCanStatus bsp_can_subscribe(BspCanHandle h, BspCanRxCallback cb, void* user)
 {
     auto* impl = to_impl(h);
     if (!impl || !cb) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
 
-    bool duplicate = false;
     const uint32_t primask = can_lock();
-    for (uint8_t i = 0U; i < impl->cb_count; ++i) {
-        if (impl->cbs[i] == cb) {
-            duplicate = true;
-            break;
-        }
+    const BspCanStatus status = state_to_status(impl->state);
+    if (status != BSP_CAN_OK) {
+        can_unlock(primask);
+        return status;
     }
-    if (!duplicate) {
-        if (impl->cb_count >= BspCanOpaque::kMaxRxCallbacks) {
+
+    for (uint8_t i = 0U; i < impl->subscription_count; ++i) {
+        if ((impl->subscriptions[i].callback == cb) &&
+            (impl->subscriptions[i].user == user)) {
             can_unlock(primask);
-            return false;
+            return BSP_CAN_OK;
         }
-        impl->cbs[impl->cb_count++] = cb;
     }
+
+    if (impl->subscription_count >= BspCanOpaque::kMaxRxCallbacks) {
+        can_unlock(primask);
+        return BSP_CAN_NO_SLOT;
+    }
+
+    impl->subscriptions[impl->subscription_count].callback = cb;
+    impl->subscriptions[impl->subscription_count].user = user;
+    ++impl->subscription_count;
     can_unlock(primask);
 
-    return ensure_started(impl);
+    return BSP_CAN_OK;
 }
 
-bool bsp_can_send(BspCanHandle h, const BspCanFrame* tx)
+BspCanStatus bsp_can_send(BspCanHandle h, const BspCanFrame* tx)
 {
     auto* impl = to_impl(h);
-    if (!impl || !tx) {
-        return false;
+    if (!impl || !impl->hcan || !tx) {
+        return BSP_CAN_INVALID_ARGUMENT;
     }
 
     // F407 bxCAN 只支持经典 CAN：标准/扩展帧，数据最多 8 字节。
     if ((tx->id_type != BSP_CAN_ID_STD) && (tx->id_type != BSP_CAN_ID_EXT)) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
     if ((tx->frame_type != BSP_CAN_FRAME_DATA) &&
         (tx->frame_type != BSP_CAN_FRAME_REMOTE)) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
     if (tx->len > 8U) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
     if ((tx->id_type == BSP_CAN_ID_STD) && (tx->id > 0x7FFUL)) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
     if ((tx->id_type == BSP_CAN_ID_EXT) && (tx->id > 0x1FFFFFFFUL)) {
-        return false;
-    }
-
-    if (!ensure_started(impl)) {
-        return false;
+        return BSP_CAN_INVALID_ARGUMENT;
     }
 
     uint8_t payload[8]{};
@@ -240,11 +311,32 @@ bool bsp_can_send(BspCanHandle h, const BspCanFrame* tx)
     th.TransmitGlobalTime = DISABLE;
 
     uint32_t mailbox = 0U;
-    const uint32_t send_primask = can_lock();
-    const HAL_StatusTypeDef status =
-        HAL_CAN_AddTxMessage(impl->hcan, &th, payload, &mailbox);
-    can_unlock(send_primask);
+    const uint32_t primask = can_lock();
 
-    // true 仅表示已装入硬件发送邮箱，不表示对方已经收到。
-    return status == HAL_OK;
+    const BspCanStatus status = state_to_status(impl->state);
+    if (status != BSP_CAN_OK) {
+        can_unlock(primask);
+        return status;
+    }
+
+    // 三个邮箱都有发送请求时，HAL 会把“无空邮箱”和驱动错误都报成 HAL_ERROR。
+    // 先按硬件状态区分正常的暂时拥塞，避免调用者把它当成总线故障。
+    if ((impl->hcan->Instance->TSR &
+         (CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2)) == 0U) {
+        can_unlock(primask);
+        return BSP_CAN_NO_MAILBOX;
+    }
+
+    const HAL_StatusTypeDef hal_status =
+        HAL_CAN_AddTxMessage(impl->hcan, &th, payload, &mailbox);
+    can_unlock(primask);
+
+    if (hal_status == HAL_OK) {
+        // 仅表示已装入硬件发送邮箱，不表示对方已经收到。
+        return BSP_CAN_OK;
+    }
+    if (hal_status == HAL_BUSY) {
+        return BSP_CAN_BUSY;
+    }
+    return BSP_CAN_DRIVER_ERROR;
 }

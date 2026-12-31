@@ -6,16 +6,25 @@
  * =========
  * - 以 `BspCanHandle` 隐藏具体 HAL/驱动实现，向上提供稳定的发送与回调注册接口。
  * - 描述经典 CAN 的标准/扩展帧、数据/远程帧。
+ * - 回调带 user 上下文，使多个 Device 实例可以共用同一个转发函数。
+ *
+ * 使用顺序：
+ * =========
+ * 1. 由 CubeMX 生成的外设初始化代码完成 CAN1 初始化。
+ * 2. 调用 bsp_can_start()，启动成功后再调用 bsp_can_subscribe()。
+ * 3. 主循环调用 bsp_can_send()；接收数据通过已订阅的回调交付。
  *
  * 线程模型与约束：
  * ===============
- * - RX 回调在 CAN1 接收中断中执行，必须轻量、不可阻塞：回调必须轻量、不可阻塞。
- * 当前为裸机实现：业务在主循环中调用 bsp_can_send()，不要在 RX 回调中发送或等待。
+ * - 当前为无 RTOS 的裸机实现。start/subscribe 只能在任务上下文调用，不能从 RX 回调调用。
+ * - RX 回调在 CAN1 接收中断中执行，必须轻量、不可阻塞，也不得发送或等待。
+ * - 发送只在主循环调用。BSP_CAN_OK 仅表示帧已装入硬件发送邮箱，不保证对端收到。
  *
- * 回调注册：
- * =========
- * - `bsp_can_init()` 是覆盖式单回调接口（legacy）。
- * - `bsp_can_add_rx_callback()` 为追加式多回调接口（按注册顺序调用），适合分布式模块订阅。
+ * 订阅生命周期：
+ * =============
+ * - subscribe 成功后立即生效，只允许在 STARTED 状态登记。
+ * - 当前不提供取消注册；user 指向的对象必须比订阅和总线活得更久。
+ * - 相同 (回调, user) 重复登记视为成功，不会占用新槽位。
  */
 
 #pragma once
@@ -24,7 +33,6 @@
 extern "C" {
 #endif
 
-#include <stdbool.h>
 #include <stdint.h>
 
 // 应用层 CAN 抽象（不依赖 HAL）
@@ -55,23 +63,35 @@ typedef struct {
     BspCanFrameType frame_type;
 } BspCanFrame;
 
-typedef void (*BspCanRxCallback)(const BspCanFrame* frame);
+typedef enum {
+    BSP_CAN_OK = 0,
+    BSP_CAN_INVALID_ARGUMENT,  // 句柄、回调或待发送帧无效
+    BSP_CAN_NOT_STARTED,       // 总线尚未启动
+    BSP_CAN_BUSY,              // 正在启动，或传输层暂时忙
+    BSP_CAN_NO_SLOT,           // 固定容量的订阅表已满
+    BSP_CAN_NO_MAILBOX,        // 当前没有空闲发送邮箱，可下个控制周期重试
+    BSP_CAN_DRIVER_ERROR,      // HAL 调用失败，或启动失败后需重新初始化硬件
+} BspCanStatus;
+
+typedef void (*BspCanRxCallback)(void* user, const BspCanFrame* frame);
 
 // 获取总线句柄。句柄归平台所有，由平台统一管理生命周期。
 BspCanHandle bsp_can_get(BspCanBus bus);
 
-// 启动接收并注册接收回调（旧版单回调接口），启动失败无法通知调用者。
-// 注意：该接口会覆盖之前注册的回调。
-void bsp_can_init(BspCanHandle h, BspCanRxCallback cb);
+// 启动 CAN1 的接收并使能中断。成功后再次调用直接返回 BSP_CAN_OK。
+// 正在由另一上下文启动时返回 BSP_CAN_BUSY；启动失败不会发布 STARTED 状态。
+BspCanStatus bsp_can_start(BspCanHandle h);
 
-// 启动接收（尚未启动时）并追加接收回调，多个回调按注册顺序依次调用。
-// 返回 false：句柄无效、回调为空、回调表已满，或启动 CAN 失败。
-// 同一个回调重复注册不会重复加入；启动成功时返回 true。
-bool bsp_can_add_rx_callback(BspCanHandle h, BspCanRxCallback cb);
+// 在已启动的总线上追加订阅；回调按成功注册的顺序依次调用。
+// 句柄无效或回调为空返回 BSP_CAN_INVALID_ARGUMENT；
+// 未启动返回 BSP_CAN_NOT_STARTED，正在启动返回 BSP_CAN_BUSY；
+// 槽位已满返回 BSP_CAN_NO_SLOT，且不修改已有订阅。
+BspCanStatus bsp_can_subscribe(BspCanHandle h, BspCanRxCallback cb, void* user);
 
-// 发送一帧。
-// 返回 true 只表示已装入硬件发送邮箱，不表示接收设备已经收到。
-bool bsp_can_send(BspCanHandle h, const BspCanFrame* tx);
+// 发送一帧。需先成功调用 bsp_can_start()，本函数不会隐式启动总线。
+// 返回 BSP_CAN_NO_MAILBOX 时未发送该帧，可由调用者在合适时机重试。
+// 返回 BSP_CAN_OK 只表示已装入硬件发送邮箱，不表示接收设备已经收到。
+BspCanStatus bsp_can_send(BspCanHandle h, const BspCanFrame* tx);
 
 #ifdef __cplusplus
 }
