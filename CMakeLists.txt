@@ -48,6 +48,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Board/Src/bsp_can_port.cpp
     Device/Src/dvc_motor_dji.cpp
+    App/Src/motor_app.cpp
 )
 
 # Add include paths
@@ -55,6 +56,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     Board/Inc
     Device/Inc
+    App/Inc
 )
 
 # Add project symbols (macros)
